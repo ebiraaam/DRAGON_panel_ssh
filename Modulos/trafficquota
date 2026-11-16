@@ -1,0 +1,95 @@
+#!/bin/bash
+# DRAGON VPS MANAGER - per-user SSH traffic quota
+#
+# TX is counted on OUTPUT packets owned by the user's sshd process.
+# RX is counted on INPUT replies belonging to connections marked by that
+# user's first OUTPUT packet. The SSH listener's initial client->server bytes
+# cannot be attributed per user by iptables alone; that limitation is explicit.
+
+set -u
+DB="/etc/VPSManager/traffic.db"
+STATE_DIR="/etc/VPSManager/traffic"
+LOCK_FILE="/run/dragon-trafficquota.lock"
+INTERVAL="${TRAFFICQUOTA_INTERVAL:-15}"
+mkdir -p "$STATE_DIR"
+touch "$DB"
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+valid_user() { [[ "$1" =~ ^[a-zA-Z0-9_.-]+$ ]] && id "$1" >/dev/null 2>&1; }
+uid_of() { id -u "$1" 2>/dev/null || echo 0; }
+out_chain() { echo "DRAGON_O_$(uid_of "$1")"; }
+in_chain() { echo "DRAGON_I_$(uid_of "$1")"; }
+
+chain_bytes() {
+    iptables -t mangle -L "$1" -v -x -n 2>/dev/null | awk 'NR>2 {sum += $2} END {print sum+0}'
+}
+
+remove_rules() {
+    local user="$1" uid oc ic
+    valid_user "$user" || return 0
+    uid=$(uid_of "$user"); oc=$(out_chain "$user"); ic=$(in_chain "$user")
+    while iptables -t mangle -D OUTPUT -m owner --uid-owner "$uid" -j "$oc" 2>/dev/null; do :; done
+    while iptables -t mangle -D OUTPUT -m owner --uid-owner "$uid" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$uid" 2>/dev/null; do :; done
+    while iptables -t mangle -D INPUT -m connmark --mark "$uid" -j "$ic" 2>/dev/null; do :; done
+    iptables -t mangle -F "$oc" 2>/dev/null || true; iptables -t mangle -X "$oc" 2>/dev/null || true
+    iptables -t mangle -F "$ic" 2>/dev/null || true; iptables -t mangle -X "$ic" 2>/dev/null || true
+}
+
+install_rules() {
+    local user="$1" uid oc ic
+    uid=$(uid_of "$user"); oc=$(out_chain "$user"); ic=$(in_chain "$user")
+    iptables -t mangle -N "$oc" 2>/dev/null || true
+    iptables -t mangle -N "$ic" 2>/dev/null || true
+    iptables -t mangle -C "$oc" -j RETURN 2>/dev/null || iptables -t mangle -A "$oc" -j RETURN
+    iptables -t mangle -C "$ic" -j RETURN 2>/dev/null || iptables -t mangle -A "$ic" -j RETURN
+    # Mark the connection before the TX accounting jump. INPUT then sees the
+    # same connmark and can count the return direction for this user.
+    iptables -t mangle -C OUTPUT -m owner --uid-owner "$uid" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$uid" 2>/dev/null || \
+        iptables -t mangle -I OUTPUT 1 -m owner --uid-owner "$uid" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$uid"
+    iptables -t mangle -C OUTPUT -m owner --uid-owner "$uid" -j "$oc" 2>/dev/null || \
+        iptables -t mangle -A OUTPUT -m owner --uid-owner "$uid" -j "$oc"
+    iptables -t mangle -C INPUT -m connmark --mark "$uid" -j "$ic" 2>/dev/null || \
+        iptables -t mangle -A INPUT -m connmark --mark "$uid" -j "$ic"
+}
+
+process_user() {
+    local user="$1" limit tx rx used state oc ic
+    valid_user "$user" || return 0
+    limit=$(awk -v u="$user" '$1==u {print $2; exit}' "$DB")
+    [[ "$limit" =~ ^[0-9]+$ ]] || return 0
+    install_rules "$user"
+    oc=$(out_chain "$user"); ic=$(in_chain "$user")
+    tx=$(chain_bytes "$oc"); rx=$(chain_bytes "$ic"); used=$((tx + rx))
+    state="$STATE_DIR/$user"
+    printf '%s %s %s\n' "$tx" "$rx" "$used" > "$state"
+    if (( limit > 0 && used >= limit )); then
+        if ! passwd -S "$user" 2>/dev/null | awk '{exit !($2 ~ /^L/)}'; then
+            usermod -L "$user" 2>/dev/null || true
+            pkill -u "$user" 2>/dev/null || true
+            printf '%s\n' "$(date -u +%FT%TZ) $user $used $limit" >> "$STATE_DIR/exhausted.log"
+        fi
+    fi
+}
+
+run_once() {
+    command -v iptables >/dev/null 2>&1 || { echo "iptables is required" >&2; return 1; }
+    while read -r user limit; do [[ -n "$user" ]] && process_user "$user"; done < "$DB"
+}
+
+report() {
+    local user limit state tx rx used
+    while read -r user limit; do
+        [[ "$user" && "$limit" =~ ^[0-9]+$ ]] || continue
+        state="$STATE_DIR/$user"; tx=0; rx=0; used=0
+        [[ -s "$state" ]] && read -r tx rx used < "$state"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$user" "$limit" "$tx" "$rx" "$used"
+    done < "$DB"
+}
+
+case "${1:-daemon}" in
+    --once) run_once ;;
+    --report) report ;;
+    --remove) [[ -n "${2:-}" ]] && remove_rules "$2" ;;
+    *) while :; do run_once >/dev/null 2>&1 || true; sleep "$INTERVAL"; done ;;
+esac

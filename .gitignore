@@ -1,0 +1,8 @@
+# Private keys and certificates
+*.key
+*.pem
+*.ovpn
+# Runtime and generated secrets
+/etc/
+*.log
+backup.vps
